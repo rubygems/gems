@@ -8,8 +8,33 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  # On a pull request, only mutate the subjects whose source changed since the base branch, because changes that only
+  # touch specs are covered by the full run on push
+  changed:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+      with:
+        ruby-version: "3.4"
+        bundler-cache: true
+    - env:
+        BASE_REF: ${{ github.base_ref }}
+      run: bundle exec mutant run --jobs "$(nproc)" --since "origin/$BASE_REF"
+  # Everywhere else, including the tag check called from push_gem.yml, mutate every subject, split across shards by
+  # taking every Nth subject so each shard gets a similar mix
+  full:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    name: full (shard ${{ matrix.shard }} of 4)
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -18,4 +43,15 @@ jobs:
       with:
         ruby-version: "3.4"
         bundler-cache: true
-    - run: bundle exec rake mutant
+    - env:
+        SHARD: ${{ matrix.shard }}
+        SHARDS: 4
+      run: |
+        mapfile -t subjects < <(bundle exec mutant environment subject list |
+          grep '^Gems' | awk -v n="$SHARDS" -v i="$SHARD" 'NR % n == i')
+        if [ "${#subjects[@]}" = 0 ]; then
+          echo "::error::Found no subjects for shard $SHARD"
+          exit 1
+        fi
+        echo "Shard $SHARD of $SHARDS: ${#subjects[@]} subjects"
+        bundle exec mutant run --jobs "$(nproc)" -- "${subjects[@]}"
